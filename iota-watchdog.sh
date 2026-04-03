@@ -1,55 +1,55 @@
 #!/bin/bash
 # ============================================================================
-#  IOTA Train at Home — Training Crash Watchdog
-#  Separate from the auto-updater. Monitors the IOTA app UI for training
-#  crash/error messages and auto-clicks Recover/Restart/Resume buttons.
+#  IOTA Train at Home — Training Crash Watchdog v2.0
 #
-#  The app stays open and processes keep running — only the training crashes
-#  and shows a message on screen. This script catches that and recovers.
+#  Monitors for the "Something went wrong" crash screen and auto-clicks
+#  the "Recover" button. Since IOTA is an Electron app, the buttons are
+#  HTML inside a web view — not native macOS buttons. So we use multiple
+#  strategies to detect and click:
+#
+#    1. Accessibility tree scan (AXWebArea elements)
+#    2. Mouse click at calculated position (Quartz/CoreGraphics)
+#    3. Keyboard fallback (Tab + Enter)
+#
+#  Checks every 1 second by default.
 # ============================================================================
 #
 #  USAGE:
 #    chmod +x iota-watchdog.sh
-#    ./iota-watchdog.sh                # run in foreground
+#    ./iota-watchdog.sh                # run watchdog
 #    ./iota-watchdog.sh install        # auto-start on login
 #    ./iota-watchdog.sh uninstall      # remove auto-start
+#    ./iota-watchdog.sh test           # scan once and show result
 #    ./iota-watchdog.sh status         # show status
 #
-#  IMPORTANT: This script needs Accessibility permissions!
-#    System Settings → Privacy & Security → Accessibility
-#    Add Terminal.app (or iTerm, etc) to the list.
+#  REQUIRES:
+#    System Settings → Privacy & Security → Accessibility → add Terminal.app
 
 # --- Configuration -----------------------------------------------------------
 
-# How often to check the IOTA window (in seconds)
-CHECK_INTERVAL="${IOTA_WATCHDOG_INTERVAL:-2}"
+# How often to check (seconds)
+CHECK_INTERVAL="${IOTA_WATCHDOG_INTERVAL:-1}"
 
-# App name (as shown in the menu bar / window title)
+# App name
 IOTA_APP_NAME="${IOTA_APP_NAME:-IOTA Train at Home}"
 
-# Cooldown: don't click recover again within this window (seconds)
-COOLDOWN="${IOTA_WATCHDOG_COOLDOWN:-15}"
+# Cooldown between recovery attempts (seconds)
+COOLDOWN="${IOTA_WATCHDOG_COOLDOWN:-10}"
 
-# Max consecutive recoveries before alerting you (0 = unlimited)
-MAX_RECOVERIES="${IOTA_WATCHDOG_MAX_RECOVERIES:-20}"
+# Max consecutive recoveries before alerting (0 = unlimited)
+MAX_RECOVERIES="${IOTA_WATCHDOG_MAX_RECOVERIES:-50}"
 
 # Log file
 LOG_FILE="${IOTA_WATCHDOG_LOG:-$HOME/.iota-watchdog.log}"
 
-# Button/text keywords to look for (case insensitive matching)
-# Add more words if you see different text on the crash screen
-RECOVER_KEYWORDS="Recover Restart Resume Retry Reconnect Reopen Continue"
-
-# Error/crash keywords to detect in the window (for logging)
-CRASH_KEYWORDS="crash error failed stopped disconnected lost"
+# Which button to prefer clicking: "Recover" or "Reload"
+PREFER_BUTTON="${IOTA_WATCHDOG_BUTTON:-Recover}"
 
 # --- End Configuration -------------------------------------------------------
 
-# State
 LAST_RECOVERY=0
 CONSECUTIVE_RECOVERIES=0
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -57,15 +57,12 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# --- Logging -----------------------------------------------------------------
-
 log() {
     local level="$1"; shift
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     echo -e "${ts} [${level}] $*" | tee -a "$LOG_FILE"
 }
-
 info()  { log "${GREEN}INFO${NC} " "$@"; }
 warn()  { log "${YELLOW}WARN${NC} " "$@"; }
 error() { log "${RED}ERROR${NC}" "$@"; }
@@ -73,44 +70,659 @@ error() { log "${RED}ERROR${NC}" "$@"; }
 banner() {
     echo -e "${CYAN}${BOLD}"
     echo "╔══════════════════════════════════════════════════════╗"
-    echo "║    🐕 IOTA Training Crash Watchdog v1.0             ║"
-    echo "║    Auto-recovers when training crashes on screen    ║"
+    echo "║    🐕 IOTA Training Crash Watchdog v2.0             ║"
+    echo "║    Electron-aware · Clicks Recover automatically    ║"
     echo "╚══════════════════════════════════════════════════════╝"
     echo -e "${NC}"
     echo ""
     echo "  App:       ${IOTA_APP_NAME}"
     echo "  Interval:  every ${CHECK_INTERVAL}s"
-    echo "  Cooldown:  ${COOLDOWN}s between recoveries"
-    echo "  Max:       ${MAX_RECOVERIES} consecutive (0=unlimited)"
+    echo "  Cooldown:  ${COOLDOWN}s"
+    echo "  Button:    ${PREFER_BUTTON}"
     echo "  Log:       ${LOG_FILE}"
     echo ""
 }
-
-# --- macOS notification ------------------------------------------------------
 
 notify() {
     osascript -e "display notification \"$2\" with title \"$1\"" 2>/dev/null || true
 }
 
-# --- Check accessibility permissions ----------------------------------------
+# =============================================================================
+#  DETECT: Check if crash screen is showing
+# =============================================================================
+
+detect_crash() {
+    # Returns 0 if crash screen detected, 1 if OK
+    # Uses multiple detection methods
+
+    local result
+    result="$(osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    if not (exists process "IOTA Train at Home") then
+        return "APP_NOT_RUNNING"
+    end if
+
+    tell process "IOTA Train at Home"
+        if (count of windows) is 0 then
+            return "NO_WINDOWS"
+        end if
+
+        -- Strategy 1: Check window title or static text elements
+        -- Electron exposes web content through accessibility
+        set crashFound to false
+
+        try
+            -- Deep scan: get entire AX tree as text
+            set allDesc to ""
+
+            tell window 1
+                -- Check all UI elements at various depths
+                set elems to every UI element
+                repeat with e in elems
+                    try
+                        set eName to name of e as text
+                        set allDesc to allDesc & " " & eName
+                    end try
+                    try
+                        set eVal to value of e as text
+                        set allDesc to allDesc & " " & eVal
+                    end try
+                    try
+                        set eDesc to description of e as text
+                        set allDesc to allDesc & " " & eDesc
+                    end try
+                    try
+                        set eTitle to title of e as text
+                        set allDesc to allDesc & " " & eTitle
+                    end try
+                    try
+                        set eHelp to help of e as text
+                        set allDesc to allDesc & " " & eHelp
+                    end try
+
+                    -- Go one level deeper
+                    try
+                        set subElems to every UI element of e
+                        repeat with se in subElems
+                            try
+                                set seName to name of se as text
+                                set allDesc to allDesc & " " & seName
+                            end try
+                            try
+                                set seVal to value of se as text
+                                set allDesc to allDesc & " " & seVal
+                            end try
+                            try
+                                set seDesc to description of se as text
+                                set allDesc to allDesc & " " & seDesc
+                            end try
+
+                            -- Go two levels deeper
+                            try
+                                set subSubElems to every UI element of se
+                                repeat with sse in subSubElems
+                                    try
+                                        set sseName to name of sse as text
+                                        set allDesc to allDesc & " " & sseName
+                                    end try
+                                    try
+                                        set sseVal to value of sse as text
+                                        set allDesc to allDesc & " " & sseVal
+                                    end try
+                                    try
+                                        set sseDesc to description of sse as text
+                                        set allDesc to allDesc & " " & sseDesc
+                                    end try
+
+                                    -- One more level
+                                    try
+                                        set deepElems to every UI element of sse
+                                        repeat with de in deepElems
+                                            try
+                                                set deName to name of de as text
+                                                set allDesc to allDesc & " " & deName
+                                            end try
+                                            try
+                                                set deVal to value of de as text
+                                                set allDesc to allDesc & " " & deVal
+                                            end try
+                                        end repeat
+                                    end try
+                                end repeat
+                            end try
+                        end repeat
+                    end try
+                end repeat
+            end tell
+        end try
+
+        -- Check for crash indicators
+        if allDesc contains "Something went wrong" then
+            return "CRASH:" & allDesc
+        end if
+        if allDesc contains "Recover" and allDesc contains "Reload" then
+            return "CRASH:" & allDesc
+        end if
+        if allDesc contains "went wrong" then
+            return "CRASH:" & allDesc
+        end if
+        if allDesc contains "error details" then
+            return "CRASH:" & allDesc
+        end if
+
+        -- Check for "Start Training" / idle screen (after recovery or fresh start)
+        if allDesc contains "Start Training" or allDesc contains "Start training" or allDesc contains "start training" then
+            -- Only flag if training is NOT already running
+            if allDesc does not contain "Training in progress" and allDesc does not contain "training..." and allDesc does not contain "Contribution" and allDesc does not contain "steps" then
+                return "NEEDS_START:" & allDesc
+            end if
+        end if
+
+        return "OK"
+    end tell
+end tell
+EOF
+    )"
+
+    echo "$result"
+    if [[ "$result" == CRASH:* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# =============================================================================
+#  CLICK STRATEGIES: Multiple ways to click "Recover"
+# =============================================================================
+
+# Strategy 1: Try clicking via Accessibility tree (might work for some Electron versions)
+click_via_accessibility() {
+    osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        set frontmost to true
+        delay 0.3
+
+        tell window 1
+            -- Try to find and click Recover button at all depths
+            set clicked to false
+
+            -- Depth 1
+            repeat with e in (every UI element)
+                if not clicked then
+                    try
+                        if (name of e as text) contains "Recover" then
+                            click e
+                            set clicked to true
+                        end if
+                    end try
+                end if
+
+                -- Depth 2
+                if not clicked then
+                    try
+                        repeat with se in (every UI element of e)
+                            if not clicked then
+                                try
+                                    if (name of se as text) contains "Recover" then
+                                        click se
+                                        set clicked to true
+                                    end if
+                                end try
+                            end if
+
+                            -- Depth 3
+                            if not clicked then
+                                try
+                                    repeat with sse in (every UI element of se)
+                                        if not clicked then
+                                            try
+                                                if (name of sse as text) contains "Recover" then
+                                                    click sse
+                                                    set clicked to true
+                                                end if
+                                            end try
+                                        end if
+
+                                        -- Depth 4
+                                        if not clicked then
+                                            try
+                                                repeat with de in (every UI element of sse)
+                                                    if not clicked then
+                                                        try
+                                                            if (name of de as text) contains "Recover" then
+                                                                click de
+                                                                set clicked to true
+                                                            end if
+                                                        end try
+                                                    end if
+                                                end repeat
+                                            end try
+                                        end if
+                                    end repeat
+                                end try
+                            end if
+                        end repeat
+                    end try
+                end if
+            end repeat
+
+            return clicked
+        end tell
+    end tell
+end tell
+EOF
+    local rc=$?
+    return $rc
+}
+
+# Strategy 2: Click by mouse position using Python + Quartz (CoreGraphics)
+# The "Recover" button is at center-left of the window
+click_via_mouse() {
+    osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        set frontmost to true
+        delay 0.3
+        set winPos to position of window 1
+        set winSize to size of window 1
+        set winX to item 1 of winPos
+        set winY to item 2 of winPos
+        set winW to item 1 of winSize
+        set winH to item 2 of winSize
+
+        -- Recover button is at roughly center of window, slightly left
+        -- From the screenshot: buttons are vertically centered + ~50px down
+        -- Recover is left button, Reload is right button
+        set recoverX to winX + (winW / 2) - 65
+        set recoverY to winY + (winH / 2) + 45
+
+        return (recoverX as text) & "," & (recoverY as text)
+    end tell
+end tell
+EOF
+}
+
+do_mouse_click() {
+    local coords="$1"
+    if [[ -z "$coords" ]]; then
+        return 1
+    fi
+
+    local x="${coords%%,*}"
+    local y="${coords##*,}"
+
+    # Use Python + Quartz to perform a real mouse click
+    python3 << PYEOF 2>/dev/null
+import time
+try:
+    from Quartz.CoreGraphics import (
+        CGEventCreateMouseEvent,
+        CGEventPost,
+        kCGEventLeftMouseDown,
+        kCGEventLeftMouseUp,
+        kCGHIDEventTap,
+        kCGMouseButtonLeft
+    )
+
+    x = float(${x})
+    y = float(${y})
+
+    # Move + click down
+    event = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, (x, y), kCGMouseButtonLeft)
+    CGEventPost(kCGHIDEventTap, event)
+    time.sleep(0.1)
+
+    # Click up
+    event = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, (x, y), kCGMouseButtonLeft)
+    CGEventPost(kCGHIDEventTap, event)
+
+    print("CLICKED")
+except Exception as e:
+    print(f"ERROR:{e}")
+PYEOF
+}
+
+# Strategy 3: Keyboard — Tab to focus Recover button, then Enter
+click_via_keyboard() {
+    osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        set frontmost to true
+        delay 0.5
+
+        -- Press Tab a few times to focus the Recover button, then Enter
+        key code 48 -- Tab
+        delay 0.2
+        key code 36 -- Enter/Return
+        delay 0.5
+
+        -- If that didn't work, try again
+        key code 48 -- Tab
+        delay 0.2
+        key code 36 -- Enter/Return
+    end tell
+end tell
+EOF
+}
+
+# Strategy 4: Use JavaScript via Electron's dev tools (if accessible)
+click_via_js() {
+    osascript << 'EOF' 2>/dev/null
+tell application "IOTA Train at Home"
+    activate
+end tell
+
+delay 0.5
+
+-- Try to execute JS via the menu: View > Developer Tools
+-- Then inject a click
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        -- Try clicking all buttons with text matching Recover
+        try
+            set allBtns to every button of window 1
+            repeat with b in allBtns
+                try
+                    if (name of b as text) contains "Recover" or (title of b as text) contains "Recover" then
+                        click b
+                        return true
+                    end if
+                end try
+            end repeat
+        end try
+
+        -- Try via menu
+        try
+            click menu item "Reload" of menu "View" of menu bar 1
+            return true
+        end try
+    end tell
+end tell
+
+return false
+EOF
+}
+
+# =============================================================================
+#  CLICK START TRAINING: Same multi-strategy approach
+# =============================================================================
+
+click_start_training_ax() {
+    osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        set frontmost to true
+        delay 0.3
+
+        tell window 1
+            set clicked to false
+
+            -- Search all depths for "Start Training" / "Start" button
+            repeat with e in (every UI element)
+                if not clicked then
+                    try
+                        set eName to name of e as text
+                        if eName contains "Start Training" or eName contains "Start training" or eName = "Start" then
+                            click e
+                            set clicked to true
+                        end if
+                    end try
+                end if
+                if not clicked then
+                    try
+                        repeat with se in (every UI element of e)
+                            if not clicked then
+                                try
+                                    set seName to name of se as text
+                                    if seName contains "Start Training" or seName contains "Start training" or seName = "Start" then
+                                        click se
+                                        set clicked to true
+                                    end if
+                                end try
+                            end if
+                            if not clicked then
+                                try
+                                    repeat with sse in (every UI element of se)
+                                        if not clicked then
+                                            try
+                                                set sseName to name of sse as text
+                                                if sseName contains "Start Training" or sseName contains "Start training" or sseName = "Start" then
+                                                    click sse
+                                                    set clicked to true
+                                                end if
+                                            end try
+                                        end if
+                                        if not clicked then
+                                            try
+                                                repeat with de in (every UI element of sse)
+                                                    if not clicked then
+                                                        try
+                                                            set deName to name of de as text
+                                                            if deName contains "Start Training" or deName contains "Start training" or deName = "Start" then
+                                                                click de
+                                                                set clicked to true
+                                                            end if
+                                                        end try
+                                                    end if
+                                                end repeat
+                                            end try
+                                        end if
+                                    end repeat
+                                end try
+                            end if
+                        end repeat
+                    end try
+                end if
+            end repeat
+            return clicked
+        end tell
+    end tell
+end tell
+EOF
+}
+
+click_start_training_mouse() {
+    # "Start Training" button is typically a big centered button
+    osascript << 'EOF' 2>/dev/null
+tell application "System Events"
+    tell process "IOTA Train at Home"
+        set frontmost to true
+        delay 0.3
+        set winPos to position of window 1
+        set winSize to size of window 1
+        set winX to item 1 of winPos
+        set winY to item 2 of winPos
+        set winW to item 1 of winSize
+        set winH to item 2 of winSize
+
+        -- Start Training is usually a big centered button
+        set btnX to winX + (winW / 2)
+        set btnY to winY + (winH / 2)
+
+        return (btnX as text) & "," & (btnY as text)
+    end tell
+end tell
+EOF
+}
+
+do_start_training() {
+    info "🐕 Clicking Start Training..."
+
+    osascript -e 'tell application "IOTA Train at Home" to activate' 2>/dev/null || true
+    sleep 0.5
+
+    # Strategy 1: AX click
+    local ax_result
+    ax_result="$(click_start_training_ax 2>&1)"
+    if [[ "$ax_result" == "true" ]]; then
+        info "🐕 ✓ Clicked Start Training via accessibility!"
+        return 0
+    fi
+
+    # Strategy 2: Mouse click at center
+    local coords
+    coords="$(click_start_training_mouse 2>&1)"
+    if [[ -n "$coords" && "$coords" == *","* ]]; then
+        local click_result
+        click_result="$(do_mouse_click "$coords" 2>&1)"
+        if [[ "$click_result" == "CLICKED" ]]; then
+            info "🐕 ✓ Clicked Start Training via mouse at ${coords}!"
+            return 0
+        fi
+    fi
+
+    # Strategy 3: Keyboard
+    info "🐕 Trying keyboard for Start Training..."
+    click_via_keyboard
+    return 0
+}
+
+# =============================================================================
+#  RECOVER: Full flow — Recover → wait → Start Training
+# =============================================================================
+
+do_recover() {
+    info "🐕 Attempting recovery..."
+
+    # Bring app to front
+    osascript -e 'tell application "IOTA Train at Home" to activate' 2>/dev/null || true
+    sleep 0.5
+
+    # Strategy 1: Accessibility click
+    info "🐕 Strategy 1: Accessibility tree click..."
+    local ax_result
+    ax_result="$(click_via_accessibility 2>&1)"
+    if [[ "$ax_result" == "true" ]]; then
+        info "🐕 ✓ Clicked Recover via accessibility!"
+    else
+        # Strategy 2: Mouse position click
+        info "🐕 Strategy 2: Mouse click at button position..."
+        local coords
+        coords="$(click_via_mouse 2>&1)"
+        if [[ -n "$coords" && "$coords" == *","* ]]; then
+            local click_result
+            click_result="$(do_mouse_click "$coords" 2>&1)"
+            if [[ "$click_result" == "CLICKED" ]]; then
+                info "🐕 ✓ Clicked Recover via mouse at ${coords}!"
+            else
+                warn "🐕 Mouse click result: ${click_result}"
+            fi
+        fi
+
+        # Strategy 3: Keyboard Tab + Enter
+        info "🐕 Strategy 3: Keyboard Tab + Enter..."
+        click_via_keyboard
+        info "🐕 ✓ Sent keyboard events"
+
+        # Strategy 4: JS / Menu fallback
+        info "🐕 Strategy 4: JS/Menu fallback..."
+        click_via_js 2>/dev/null || true
+    fi
+
+    # Wait for app to reload after Recover
+    info "🐕 Waiting for app to reload..."
+    sleep 5
+
+    # Now check if we need to click Start Training
+    local post_check
+    post_check="$(detect_crash 2>/dev/null)"
+
+    if [[ "$post_check" == NEEDS_START:* ]]; then
+        info "🐕 Start Training screen detected after recovery."
+        do_start_training
+        sleep 3
+    elif [[ "$post_check" == CRASH:* ]]; then
+        warn "🐕 Crash screen still showing. Will retry next cycle."
+        return 1
+    else
+        info "🐕 ✓ App looks good after recovery!"
+    fi
+
+    return 0
+}
+
+# =============================================================================
+#  MAIN WATCHDOG LOOP
+# =============================================================================
+
+watchdog_loop() {
+    info "🐕 Watchdog active — checking every ${CHECK_INTERVAL}s..."
+
+    while true; do
+        sleep "$CHECK_INTERVAL"
+
+        local now
+        now="$(date +%s)"
+
+        # Cooldown
+        local elapsed=$((now - LAST_RECOVERY))
+        if [[ $elapsed -lt $COOLDOWN ]]; then
+            continue
+        fi
+
+        # Max recoveries
+        if [[ $MAX_RECOVERIES -gt 0 && $CONSECUTIVE_RECOVERIES -ge $MAX_RECOVERIES ]]; then
+            if [[ $CONSECUTIVE_RECOVERIES -eq $MAX_RECOVERIES ]]; then
+                error "🐕 ${MAX_RECOVERIES} consecutive crashes! Check the app manually."
+                notify "IOTA Watchdog" "Too many crashes (${MAX_RECOVERIES}). Pausing."
+                ((CONSECUTIVE_RECOVERIES++))
+            fi
+            sleep 60
+            # Check if it recovered
+            if ! detect_crash >/dev/null 2>&1; then
+                info "🐕 App recovered on its own! Resetting."
+                CONSECUTIVE_RECOVERIES=0
+            fi
+            continue
+        fi
+
+        # Detect crash or idle state
+        local detect_result
+        detect_result="$(detect_crash 2>/dev/null)"
+
+        case "$detect_result" in
+            "APP_NOT_RUNNING"|"NO_WINDOWS")
+                # Not our job
+                ;;
+            "OK")
+                if [[ $CONSECUTIVE_RECOVERIES -gt 0 ]]; then
+                    info "🐕 Training stable. Reset counter (was ${CONSECUTIVE_RECOVERIES})."
+                    CONSECUTIVE_RECOVERIES=0
+                fi
+                ;;
+            NEEDS_START:*)
+                warn "🐕 Start Training button detected — training is idle!"
+                notify "IOTA Watchdog" "Clicking Start Training..."
+                LAST_RECOVERY="$now"
+                do_start_training
+                ;;
+            CRASH:*)
+                ((CONSECUTIVE_RECOVERIES++))
+                LAST_RECOVERY="$now"
+                warn "🐕 CRASH DETECTED! Recovery attempt #${CONSECUTIVE_RECOVERIES}"
+                notify "IOTA Watchdog" "Training crashed! Recovering... (#${CONSECUTIVE_RECOVERIES})"
+
+                do_recover
+                ;;
+        esac
+    done
+}
+
+# =============================================================================
+#  CHECK ACCESSIBILITY
+# =============================================================================
 
 check_accessibility() {
-    # Try a simple AppleScript that requires accessibility
     local result
-    result="$(osascript -e '
-    tell application "System Events"
-        return (exists process 1)
-    end tell
-    ' 2>&1)"
-
+    result="$(osascript -e 'tell application "System Events" to return exists process 1' 2>&1)"
     if [[ "$result" == *"not allowed"* || "$result" == *"assistive"* || "$result" == *"1728"* ]]; then
         echo ""
         error "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         error "  Accessibility permission required!"
         error ""
-        error "  Go to: System Settings → Privacy & Security"
-        error "         → Accessibility"
-        error "  Add your terminal app (Terminal.app / iTerm / etc)"
+        error "  System Settings → Privacy & Security → Accessibility"
+        error "  Add: /Applications/Utilities/Terminal.app"
         error "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         echo ""
         return 1
@@ -119,311 +731,8 @@ check_accessibility() {
 }
 
 # =============================================================================
-#  CORE: Scan IOTA window and click recover buttons
+#  LaunchAgent
 # =============================================================================
-
-scan_and_recover() {
-    # This AppleScript does the heavy lifting:
-    #   1. Finds all windows of the IOTA app
-    #   2. Scans ALL UI elements (buttons, static text, links, groups)
-    #   3. Looks for crash/error text
-    #   4. Looks for recover-type buttons and clicks them
-    #   5. Returns what it found and what it clicked
-
-    local result
-    result="$(osascript << 'APPLESCRIPT'
-    use framework "Foundation"
-    use scripting additions
-
-    set appName to do shell script "echo $IOTA_APP_NAME"
-    if appName is "" then set appName to "IOTA Train at Home"
-
-    set recoverWords to {"recover", "restart", "resume", "retry", "reconnect", "reopen", "continue", "start training", "start again", "try again", "ok"}
-    set crashWords to {"crash", "error", "failed", "stopped", "disconnected", "lost", "problem", "unexpected", "terminated", "not responding"}
-
-    set foundCrash to false
-    set clickedButton to ""
-    set crashText to ""
-
-    tell application "System Events"
-        -- Check if the app is running
-        if not (exists process appName) then
-            return "APP_NOT_RUNNING"
-        end if
-
-        tell process appName
-            set frontmost to true
-            delay 0.3
-
-            set allWindows to every window
-            if (count of allWindows) is 0 then
-                return "NO_WINDOWS"
-            end if
-
-            repeat with w in allWindows
-                -- Get all UI elements recursively (up to 4 levels deep)
-                set allElements to {}
-
-                try
-                    set allElements to allElements & (every UI element of w)
-                end try
-                try
-                    repeat with el in (every group of w)
-                        set allElements to allElements & {el}
-                        try
-                            set allElements to allElements & (every UI element of el)
-                        end try
-                        try
-                            repeat with el2 in (every group of el)
-                                set allElements to allElements & {el2}
-                                try
-                                    set allElements to allElements & (every UI element of el2)
-                                end try
-                                try
-                                    repeat with el3 in (every group of el2)
-                                        set allElements to allElements & {el3}
-                                        try
-                                            set allElements to allElements & (every UI element of el3)
-                                        end try
-                                    end repeat
-                                end try
-                            end repeat
-                        end try
-                    end repeat
-                end try
-
-                -- Also check scroll areas and web areas (Electron apps)
-                try
-                    repeat with sa in (every scroll area of w)
-                        set allElements to allElements & {sa}
-                        try
-                            set allElements to allElements & (every UI element of sa)
-                        end try
-                        try
-                            repeat with wa in (every group of sa)
-                                set allElements to allElements & {wa}
-                                try
-                                    set allElements to allElements & (every UI element of wa)
-                                end try
-                            end repeat
-                        end try
-                    end repeat
-                end try
-
-                -- Scan all elements
-                repeat with elem in allElements
-                    try
-                        set elemName to ""
-                        try
-                            set elemName to name of elem
-                        end try
-                        set elemValue to ""
-                        try
-                            set elemValue to value of elem
-                        end try
-                        set elemDesc to ""
-                        try
-                            set elemDesc to description of elem
-                        end try
-                        set elemRole to ""
-                        try
-                            set elemRole to role of elem
-                        end try
-                        set elemTitle to ""
-                        try
-                            set elemTitle to title of elem
-                        end try
-
-                        -- Combine all text from this element
-                        set allText to (elemName & " " & elemValue & " " & elemDesc & " " & elemTitle)
-
-                        -- Check for crash/error text
-                        repeat with cw in crashWords
-                            if allText contains (cw as text) then
-                                set foundCrash to true
-                                if crashText is "" then
-                                    set crashText to allText
-                                end if
-                            end if
-                        end repeat
-
-                        -- Check for recover buttons and click them
-                        if clickedButton is "" then
-                            if elemRole contains "Button" or elemRole contains "AXButton" or elemRole contains "AXLink" then
-                                repeat with rw in recoverWords
-                                    if allText contains (rw as text) then
-                                        try
-                                            click elem
-                                            set clickedButton to elemName
-                                        end try
-                                        exit repeat
-                                    end if
-                                end repeat
-                            end if
-
-                            -- Also try clicking static text / links that look like buttons
-                            if clickedButton is "" and (elemRole contains "Link" or elemRole contains "AXLink") then
-                                repeat with rw in recoverWords
-                                    if allText contains (rw as text) then
-                                        try
-                                            click elem
-                                            set clickedButton to elemName
-                                        end try
-                                        exit repeat
-                                    end if
-                                end repeat
-                            end if
-                        end if
-
-                    end try
-                end repeat
-            end repeat
-        end tell
-    end tell
-
-    if clickedButton is not "" then
-        return "CLICKED:" & clickedButton
-    else if foundCrash then
-        return "CRASH_DETECTED:" & (text 1 thru (min of {200, length of crashText}) of crashText)
-    else
-        return "OK"
-    end if
-
-APPLESCRIPT
-    2>&1)" || true
-
-    echo "$result"
-}
-
-# =============================================================================
-#  Fallback: keyboard-based recovery
-# =============================================================================
-
-try_keyboard_recovery() {
-    # If we detected a crash but couldn't find a button, try:
-    #   1. Press Enter (might hit a default "Recover" button)
-    #   2. Press Tab + Enter (might focus and hit the button)
-    #   3. Press Escape first to close any overlay, then Enter
-
-    osascript << 'APPLESCRIPT'
-    tell application "System Events"
-        try
-            set appName to do shell script "echo $IOTA_APP_NAME"
-            if appName is "" then set appName to "IOTA Train at Home"
-            tell process appName
-                set frontmost to true
-                delay 0.5
-                -- Try Enter key (hits default button)
-                key code 36
-                delay 1
-                -- Try Tab then Enter (focus next button, then press)
-                key code 48
-                delay 0.3
-                key code 36
-            end tell
-        end try
-    end tell
-APPLESCRIPT
-    2>/dev/null || true
-}
-
-# =============================================================================
-#  Main watchdog loop
-# =============================================================================
-
-watchdog_loop() {
-    info "🐕 Watchdog active — monitoring IOTA window..."
-
-    while true; do
-        sleep "$CHECK_INTERVAL"
-
-        local now
-        now="$(date +%s)"
-
-        # Cooldown check
-        local elapsed=$((now - LAST_RECOVERY))
-        if [[ $elapsed -lt $COOLDOWN ]]; then
-            continue
-        fi
-
-        # Max recoveries check
-        if [[ $MAX_RECOVERIES -gt 0 && $CONSECUTIVE_RECOVERIES -ge $MAX_RECOVERIES ]]; then
-            if [[ $CONSECUTIVE_RECOVERIES -eq $MAX_RECOVERIES ]]; then
-                error "🐕 Hit max recoveries (${MAX_RECOVERIES}). Giving up."
-                error "   Something is seriously wrong. Check the app."
-                notify "IOTA Watchdog" "Training crashed ${MAX_RECOVERIES} times. Check manually!"
-                ((CONSECUTIVE_RECOVERIES++))
-            fi
-            # Keep checking but less frequently
-            sleep 60
-            # Check if training recovered on its own
-            local check
-            check="$(scan_and_recover 2>/dev/null)"
-            if [[ "$check" == "OK" ]]; then
-                info "🐕 Training recovered on its own! Resetting counter."
-                CONSECUTIVE_RECOVERIES=0
-            fi
-            continue
-        fi
-
-        # Scan the window
-        local result
-        result="$(scan_and_recover 2>/dev/null)"
-
-        case "$result" in
-            "APP_NOT_RUNNING")
-                # App not running at all — not our job (auto-updater handles this)
-                ;;
-
-            "NO_WINDOWS")
-                # App running but no windows — might be minimized, skip
-                ;;
-
-            "OK")
-                # Everything fine
-                if [[ $CONSECUTIVE_RECOVERIES -gt 0 ]]; then
-                    info "🐕 Training stable. Resetting counter (was: ${CONSECUTIVE_RECOVERIES} recoveries)."
-                    CONSECUTIVE_RECOVERIES=0
-                fi
-                ;;
-
-            CLICKED:*)
-                local button="${result#CLICKED:}"
-                ((CONSECUTIVE_RECOVERIES++))
-                LAST_RECOVERY="$now"
-                warn "🐕 CLICKED \"${button}\" — recovery #${CONSECUTIVE_RECOVERIES}"
-                notify "IOTA Watchdog" "Training crashed. Clicked \"${button}\" (#${CONSECUTIVE_RECOVERIES})"
-                ;;
-
-            CRASH_DETECTED:*)
-                local text="${result#CRASH_DETECTED:}"
-                warn "🐕 Crash detected but no button found: ${text}"
-                info "🐕 Trying keyboard recovery (Enter key)..."
-
-                try_keyboard_recovery
-                ((CONSECUTIVE_RECOVERIES++))
-                LAST_RECOVERY="$now"
-                notify "IOTA Watchdog" "Training crashed. Tried keyboard recovery (#${CONSECUTIVE_RECOVERIES})"
-                ;;
-
-            *"not allowed"*|*"assistive"*|*"1728"*)
-                error "🐕 Accessibility permission denied! Cannot monitor window."
-                error "   System Settings → Privacy & Security → Accessibility"
-                notify "IOTA Watchdog" "Needs Accessibility permission!"
-                sleep 60
-                ;;
-
-            *)
-                # Unknown response — log it
-                if [[ -n "$result" && "$result" != *"execution error"* ]]; then
-                    warn "🐕 Unexpected: ${result}"
-                fi
-                ;;
-        esac
-    done
-}
-
-# --- LaunchAgent (separate from auto-updater) --------------------------------
 
 install_launchagent() {
     local plist_path="$HOME/Library/LaunchAgents/ai.macrocosmos.iota-watchdog.plist"
@@ -465,7 +774,6 @@ PLIST
     launchctl load "$plist_path" 2>/dev/null || true
     info "Watchdog LaunchAgent installed!"
     info "Plist: ${plist_path}"
-    echo ""
     info "To remove: ./iota-watchdog.sh uninstall"
 }
 
@@ -480,110 +788,114 @@ uninstall_launchagent() {
     fi
 }
 
-# --- CLI ---------------------------------------------------------------------
+# =============================================================================
+#  CLI
+# =============================================================================
 
 usage() {
     echo "Usage: $0 [command]"
     echo ""
     echo "Commands:"
     echo "  (none)     Run watchdog (default)"
-    echo "  install    Install as LaunchAgent (auto-start on login)"
-    echo "  uninstall  Remove the LaunchAgent"
-    echo "  test       Scan the IOTA window once and show what's found"
-    echo "  status     Show watchdog status"
+    echo "  install    Install as LaunchAgent"
+    echo "  uninstall  Remove LaunchAgent"
+    echo "  test       Scan window once and try recovery if crash found"
+    echo "  detect     Just check if crash screen is showing (no click)"
+    echo "  click      Force click Recover now (even if no crash detected)"
+    echo "  status     Show status"
     echo "  help       Show this help"
 }
 
 show_status() {
     banner
-
-    # Check if IOTA app is running
     if osascript -e "tell application \"System Events\" to return exists process \"${IOTA_APP_NAME}\"" 2>/dev/null | grep -q "true"; then
-        echo -e "  IOTA app:        ${GREEN}RUNNING${NC}"
+        echo -e "  IOTA app:       ${GREEN}RUNNING${NC}"
     else
-        echo -e "  IOTA app:        ${RED}NOT RUNNING${NC}"
+        echo -e "  IOTA app:       ${RED}NOT RUNNING${NC}"
     fi
 
-    # Check LaunchAgent
     local plist_path="$HOME/Library/LaunchAgents/ai.macrocosmos.iota-watchdog.plist"
     if [[ -f "$plist_path" ]]; then
-        echo -e "  Watchdog:        ${GREEN}INSTALLED (LaunchAgent)${NC}"
+        echo -e "  Watchdog:       ${GREEN}INSTALLED${NC}"
     else
-        echo -e "  Watchdog:        ${YELLOW}NOT INSTALLED${NC}"
+        echo -e "  Watchdog:       ${YELLOW}NOT INSTALLED${NC}"
     fi
 
-    # Check accessibility
     if check_accessibility 2>/dev/null; then
-        echo -e "  Accessibility:   ${GREEN}GRANTED${NC}"
+        echo -e "  Accessibility:  ${GREEN}OK${NC}"
     else
-        echo -e "  Accessibility:   ${RED}NOT GRANTED${NC}"
+        echo -e "  Accessibility:  ${RED}DENIED${NC}"
     fi
-
     echo ""
 }
 
 test_scan() {
     banner
-    info "Running single scan of IOTA window..."
+    info "Scanning IOTA window..."
     echo ""
 
-    if ! check_accessibility; then
-        return 1
-    fi
+    if ! check_accessibility; then return 1; fi
 
     local result
-    result="$(scan_and_recover)"
+    result="$(detect_crash 2>/dev/null)"
 
-    echo ""
     case "$result" in
         "APP_NOT_RUNNING")
             warn "IOTA app is not running."
             ;;
         "NO_WINDOWS")
-            warn "IOTA is running but no windows found (minimized?)."
+            warn "IOTA running but no windows visible."
             ;;
         "OK")
-            info "Window looks normal — no crash detected. ✓"
+            info "Window looks normal — training running. ✓"
             ;;
-        CLICKED:*)
-            info "Found and clicked: ${result#CLICKED:}"
+        NEEDS_START:*)
+            warn "Start Training button detected — training is idle!"
+            echo ""
+            info "Clicking Start Training..."
+            do_start_training
             ;;
-        CRASH_DETECTED:*)
-            warn "Crash detected: ${result#CRASH_DETECTED:}"
-            warn "But no clickable recover button was found."
-            ;;
-        *)
-            warn "Result: ${result}"
+        CRASH:*)
+            warn "CRASH SCREEN DETECTED!"
+            warn "Text found: ${result#CRASH:}"
+            echo ""
+            info "Attempting full recovery (Recover → Start Training)..."
+            do_recover
             ;;
     esac
     echo ""
 }
 
-# --- Entrypoint --------------------------------------------------------------
+force_click() {
+    banner
+    info "Force clicking Recover..."
+    do_recover
+}
 
 main() {
     local cmd="${1:-run}"
-
-    # Export for AppleScript subshells
     export IOTA_APP_NAME
 
     case "$cmd" in
-        install)   banner; install_launchagent ;;
-        uninstall) uninstall_launchagent ;;
-        test)      test_scan ;;
-        status)    show_status ;;
+        install)    banner; install_launchagent ;;
+        uninstall)  uninstall_launchagent ;;
+        test)       test_scan ;;
+        detect)
+            local r; r="$(detect_crash 2>/dev/null)"
+            echo "$r"
+            ;;
+        click)      force_click ;;
+        status)     show_status ;;
         help|--help|-h) usage ;;
         run|"")
             banner
-
             if ! check_accessibility; then
                 error "Cannot run without Accessibility permissions."
                 exit 1
             fi
-
-            info "Starting crash watchdog (Ctrl+C to stop)..."
+            info "Starting watchdog (Ctrl+C to stop)..."
             echo ""
-            trap 'info "Watchdog shutting down."; exit 0' INT TERM
+            trap 'info "Watchdog stopped."; exit 0' INT TERM
             watchdog_loop
             ;;
         *) error "Unknown: $cmd"; usage; exit 1 ;;
